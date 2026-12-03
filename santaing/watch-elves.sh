@@ -40,6 +40,14 @@ FREE_MIN_PCT="${WATCH_FREE_MIN_PCT:-8}"  # live free-memory floor, %. NOT swap-u
 
 STAY="${WATCH_STAY:-0}"               # 1 = never self-terminate (fleet gets reassigned)
 
+# Optional Foundlings operation-store monitoring. WATCH_JJ_REPOS is a newline-separated
+# list and WATCH_JJ_MAINTENANCE_TOOL points at tools/scripts/jj_op_maintenance.py.
+# Checks run hourly; destructive maintenance runs once per UTC day only after every
+# watched pane has been terminal for two passes.
+OP_STORE_REPOS="${WATCH_JJ_REPOS:-}"
+OP_STORE_TOOL="${WATCH_JJ_MAINTENANCE_TOOL:-}"
+OP_STORE_CHECK_GAP="${WATCH_JJ_CHECK_GAP:-3600}"
+
 # DEFAULT ON: resume a lane stalled on the provider's model-capacity error, silently.
 # The stall is the provider's, not the lane's: nothing needs deciding, so waking the
 # orchestrator for it wastes its tokens. By default (WATCH_AUTORESUME=1) the watcher sends
@@ -144,6 +152,91 @@ resources() {
         else
             state_set __mem state ok
         fi
+    fi
+}
+
+check_op_store_sizes() {
+    [ -n "$OP_STORE_REPOS" ] || return 0
+    [ -n "$OP_STORE_TOOL" ] || {
+        transition __opstore_config error \
+            "OP-STORE-CHECK-ERROR WATCH_JJ_REPOS is set but WATCH_JJ_MAINTENANCE_TOOL is empty"
+        return 0
+    }
+    now=$(date +%s)
+    last=$(state_get __opstore_check checked_at 0)
+    [ $(( now - last )) -ge "$OP_STORE_CHECK_GAP" ] || return 0
+    state_set __opstore_check checked_at "$now"
+
+    set --
+    while IFS= read -r repo; do
+        [ -n "$repo" ] && set -- "$@" "$repo"
+    done <<EOF
+$OP_STORE_REPOS
+EOF
+    [ $# -gt 0 ] || return 0
+
+    output=$(python3 "$OP_STORE_TOOL" --check "$@" 2>&1)
+    status=$?
+    if [ "$status" -eq 1 ] && printf '%s\n' "$output" | grep -q ' OVER'; then
+        while IFS= read -r line; do
+            case "$line" in
+                *" OVER")
+                    repo="${line%%:*}"
+                    key=$(printf '%s' "$repo" | cksum | awk '{print $1}')
+                    transition "__opstore_$key" over "OP-STORE-OVER $line"
+                    ;;
+                *": op_store "*)
+                    repo="${line%%:*}"
+                    key=$(printf '%s' "$repo" | cksum | awk '{print $1}')
+                    transition "__opstore_$key" ok "OP-STORE-OK $line"
+                    ;;
+            esac
+        done <<EOF
+$output
+EOF
+        return 0
+    fi
+    if [ "$status" -ne 0 ]; then
+        clean_output=$(printf '%s' "$output" | tr '\n' ' ')
+        transition __opstore_check error "OP-STORE-CHECK-ERROR exit=$status $clean_output"
+        return 0
+    fi
+
+    while IFS= read -r line; do
+        case "$line" in
+            *": op_store "*)
+                repo="${line%%:*}"
+                key=$(printf '%s' "$repo" | cksum | awk '{print $1}')
+                transition "__opstore_$key" ok "OP-STORE-OK $line"
+                ;;
+        esac
+    done <<EOF
+$output
+EOF
+}
+
+run_daily_op_store_trim() {
+    [ -n "$OP_STORE_REPOS" ] || return 0
+    [ -n "$OP_STORE_TOOL" ] || return 0
+    today=$(date -u +%F)
+    [ "$(state_get __opstore_daily date '')" = "$today" ] && return 0
+    state_set __opstore_daily date "$today"
+
+    set --
+    while IFS= read -r repo; do
+        [ -n "$repo" ] && set -- "$@" "$repo"
+    done <<EOF
+$OP_STORE_REPOS
+EOF
+    [ $# -gt 0 ] || return 0
+
+    output=$(python3 "$OP_STORE_TOOL" --execute --quiesced "$@" 2>&1)
+    status=$?
+    clean_output=$(printf '%s' "$output" | tr '\n' ' ')
+    if [ "$status" -eq 0 ]; then
+        transition __opstore_daily result "OP-STORE-DAILY-TRIM-DONE $today $clean_output"
+    else
+        transition __opstore_daily result "OP-STORE-DAILY-TRIM-FAILED $today exit=$status $clean_output"
     fi
 }
 
@@ -290,14 +383,18 @@ while true; do
         esac
     done
     resources
+    check_op_store_sizes
 
     # Wind down when the whole fleet is terminal. Confirmed over two passes so a
     # session caught mid-relaunch cannot end the watch early.
-    if [ "$STAY" != 1 ] && [ "$terminal" -eq "$total" ]; then
+    if [ "$terminal" -eq "$total" ]; then
         settled=$(( settled + 1 ))
         if [ "$settled" -ge 2 ]; then
-            emit "FLEET-COMPLETE all $total helper(s) terminal — disarming watcher"
-            exit 0
+            run_daily_op_store_trim
+            if [ "$STAY" != 1 ]; then
+                emit "FLEET-COMPLETE all $total helper(s) terminal — disarming watcher"
+                exit 0
+            fi
         fi
     else
         settled=0
