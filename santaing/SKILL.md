@@ -550,6 +550,12 @@ run through the `Monitor` tool so each stdout line becomes one event:
 <skill-dir>/watch-elves.sh <report-dir> codex codex2 codex3 rudolph
 ```
 
+For operation-store monitoring, set `WATCH_JJ_REPOS` to newline-separated repo paths and
+`WATCH_JJ_MAINTENANCE_TOOL` to the Foundlings `tools/scripts/jj_op_maintenance.py` path.
+The watcher checks hourly and alerts on stores over 5 GiB. With `WATCH_STAY=1`, it runs
+the daily prune and trim only after every watched session is terminal for two passes; include
+every repo writer in the watched sessions.
+
 **For a long campaign, arm `supervise-elves.sh` instead** (shipped next to this
 file); it wraps the watcher and closes the one gap the watcher cannot close for
 itself:
